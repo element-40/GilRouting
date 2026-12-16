@@ -41,6 +41,7 @@ public sealed class Plugin : IDalamudPlugin
     private string? pendingBalanceChatMessage;
 
     private int remainingGil = 0;
+    private long senderReserveGil;
     private bool isTradeInProgress = false;
     private int pendingGil;
     private DateTime nextActionAt;
@@ -53,6 +54,10 @@ public sealed class Plugin : IDalamudPlugin
 
     // Receiver automation: armed explicitly by the player, never automatically on load.
     private bool receiverArmed;
+    private bool receiverContinuous;
+    private long receiverTotalReceived;
+    private long receiverIdleStarted;
+    private const int ReceiverIdleSeconds = 10;
     private ReceiverStage receiverStage = ReceiverStage.WaitingForTrade;
     private enum ReceiverStage { WaitingForTrade, WaitingForSenderReady, WaitingForConfirmation, WaitingForClose, WaitingForWindowToDisappear }
     private DateTime receiverStageAt;
@@ -77,12 +82,12 @@ public sealed class Plugin : IDalamudPlugin
         Framework.Update += OnFrameworkUpdate;
         CommandManager.AddHandler("/gilsend", new CommandInfo(OnCommand)
         {
-            HelpMessage = "Starts automated gil trading: /gilsend <amount>"
+            HelpMessage = "Starts automated gil trading: /gilsend <amount or negative reserve>"
         });
 
         CommandManager.AddHandler("/gilreceive", new CommandInfo(OnReceiveCommand)
         {
-            HelpMessage = "Arms automatic incoming trade acceptance: /gilreceive <expected total gil>, /gilreceive off"
+            HelpMessage = "Arms automatic incoming trade acceptance: /gilreceive [expected total gil], /gilreceive off"
         });
 
         Log.Information($"===GilRouting Loaded===");
@@ -119,6 +124,7 @@ public sealed class Plugin : IDalamudPlugin
                 case TradeStage.WaitingForWindow:
                     var trade = GameGui.GetAddonByName<AtkUnitBase>("Trade");
                     if (trade == null || !trade->IsVisible) return;
+                    if (!TryCheckSenderBalance(pendingGil, remainingGil)) { Abort("Sender balance insufficient for remaining transfer."); return; }
                     TradeAmount(pendingGil);
                     stage = TradeStage.WaitingForNumeric;
                     nextActionAt = DateTime.UtcNow.AddMilliseconds(300);
@@ -146,6 +152,7 @@ public sealed class Plugin : IDalamudPlugin
                     if (receiverOk == null || receiverOk->Alpha_2 <= 200) return;
                     agent = GetTradeAgent();
                     if (agent == null) return;
+                    if (!TryCheckSenderBalance(pendingGil, remainingGil)) { Abort("Sender balance insufficient for remaining transfer."); return; }
                     SendAgentEvent(agent, 0, 0, false);
                     stage = TradeStage.WaitingForCompletion;
                     nextActionAt = DateTime.UtcNow.AddMilliseconds(250);
@@ -187,14 +194,17 @@ public sealed class Plugin : IDalamudPlugin
                 // Do not start another trade until the old window has disappeared.
                 receiverCompletionSeen = true;
                 // Count only completed trades, never a merely visible offer.
-                if (receiverPendingGil <= 0 || receiverPendingGil > receiverRemainingGil)
+                if (receiverPendingGil <= 0 || (!receiverContinuous && receiverPendingGil > receiverRemainingGil))
                 {
                     StopReceiver("Unexpected completion without a validated pending gil amount.");
                     return;
                 }
-                receiverRemainingGil -= receiverPendingGil;
+                if (!receiverContinuous) receiverRemainingGil -= receiverPendingGil;
+                receiverTotalReceived += receiverPendingGil;
                 receiverCompletedTrades++;
-                ChatGui.Print($"GilRouting: Received {receiverPendingGil:N0} gil in trade #{receiverCompletedTrades}; {receiverRemainingGil:N0} remaining.");
+                ChatGui.Print(receiverContinuous
+                    ? $"GilRouting: Received {receiverPendingGil:N0} gil in trade #{receiverCompletedTrades}; {receiverTotalReceived:N0} total received."
+                    : $"GilRouting: Received {receiverPendingGil:N0} gil in trade #{receiverCompletedTrades}; {receiverRemainingGil:N0} remaining.");
                 receiverPendingGil = 0;
                 receiverStage = ReceiverStage.WaitingForWindowToDisappear;
                 receiverStageAt = DateTime.UtcNow;
@@ -385,9 +395,11 @@ public sealed class Plugin : IDalamudPlugin
             StopReceiver("Receiver automation disabled.");
             return;
         }
-        if (!int.TryParse(arg, out var amount) || amount <= 0)
+        var continuous = arg.Length == 0;
+        int amount = 0;
+        if (!continuous && (!int.TryParse(arg, out amount) || amount <= 0))
         {
-            ReportPlayerError("GilRouting: Usage: /gilreceive <expected total gil> or /gilreceive off");
+            ReportPlayerError("GilRouting: Usage: /gilreceive [expected total gil] or /gilreceive off");
             return;
         }
         if (isTradeInProgress)
@@ -399,11 +411,15 @@ public sealed class Plugin : IDalamudPlugin
         // Compare first names only, using the full current target where available.
         var target = TargetManager.Target;
         var expectedFirstName = FirstNameOnly(target?.Name.TextValue);
-        if (expectedFirstName == null)
+        if (!continuous && expectedFirstName == null)
         {
             ReportPlayerError("GilRouting: Target the sending player before using /gilreceive.");
             return;
         }
+        if (receiverArmed) { ReportPlayerError("GilRouting: Disable existing receive mode first."); return; }
+        receiverContinuous = continuous;
+        receiverTotalReceived = 0;
+        receiverIdleStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         receiverExpectedSenderFirstName = expectedFirstName;
         receiverValidatedSenderFirstName = null;
         receiverExpectedGil = amount;
@@ -418,11 +434,16 @@ public sealed class Plugin : IDalamudPlugin
         receiverStage = ReceiverStage.WaitingForTrade;
         receiverStageAt = DateTime.UtcNow;
         receiverNextActionAt = DateTime.UtcNow;
-        ChatGui.Print($"GilRouting: Receiver armed for {amount:N0} gil. Gil trade amount must match each expected installment. Sender first name must match targeted player ({receiverExpectedSenderFirstName}). Use /gilreceive off to stop.");
+        if (continuous)
+            ChatGui.Print("GilRouting: Continuous receiving armed for incoming gil trades from any sender. Stops after 10 seconds without a trade. Use /gilreceive off to stop.");
+        else ChatGui.Print($"GilRouting: Receiver armed for {amount:N0} gil. Gil trade amount must match each expected installment. Sender first name must match targeted player ({receiverExpectedSenderFirstName}). Use /gilreceive off to stop.");
     }
 
     private void StopReceiver(string reason)
     {
+        if (receiverArmed && receiverContinuous)
+            reason += $" Received {receiverTotalReceived:N0} gil across {receiverCompletedTrades} completed trade(s).";
+        receiverContinuous = false;
         receiverArmed = false;
         receiverSawTrade = false;
         receiverYesClicked = false;
@@ -515,7 +536,7 @@ public sealed class Plugin : IDalamudPlugin
             {
                 if (!visible)
                 {
-                    if (receiverRemainingGil == 0)
+                    if (!receiverContinuous && receiverRemainingGil == 0)
                     {
                         StopReceiver($"Expected total of {receiverExpectedGil:N0} gil completed across {receiverCompletedTrades} trade(s). Receiver automation disabled.");
                         return;
@@ -528,6 +549,7 @@ public sealed class Plugin : IDalamudPlugin
                     receiverPendingGil = 0;
                     receiverValidatedSenderFirstName = null;
                     receiverStageAt = DateTime.UtcNow;
+                    receiverIdleStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                     receiverNextActionAt = DateTime.UtcNow.AddMilliseconds(400);
                     ChatGui.Print("GilRouting: Receiver ready for next trade.");
                 }
@@ -537,7 +559,12 @@ public sealed class Plugin : IDalamudPlugin
             }
             if (!visible)
             {
-                if (receiverStage == ReceiverStage.WaitingForTrade) return;
+                if (receiverStage == ReceiverStage.WaitingForTrade)
+                {
+                    if (receiverContinuous && System.Diagnostics.Stopwatch.GetElapsedTime(receiverIdleStarted).TotalSeconds >= ReceiverIdleSeconds)
+                        StopReceiver("No incoming trade for 10 seconds. Receiver automation disabled.");
+                    return;
+                }
                 // Never click another trade or unrelated confirmation after the active trade closes.
                 if (receiverStage == ReceiverStage.WaitingForClose)
                 {
@@ -551,11 +578,11 @@ public sealed class Plugin : IDalamudPlugin
             }
             // Recheck the Trade addon name and current target on every active
             // update, including immediately before the final confirmation.
-            if (receiverStage != ReceiverStage.WaitingForClose && !ValidateReceiverSender(trade)) return;
+            if (!receiverContinuous && receiverStage != ReceiverStage.WaitingForClose && !ValidateReceiverSender(trade)) return;
             receiverSawTrade = true;
             if (receiverStage == ReceiverStage.WaitingForTrade)
             {
-                receiverPendingGil = CalculateTradeAmount(receiverRemainingGil, MaxTradeAmount);
+                receiverPendingGil = receiverContinuous ? 0 : CalculateTradeAmount(receiverRemainingGil, MaxTradeAmount);
                 receiverStage = ReceiverStage.WaitingForSenderReady;
                 receiverStageAt = DateTime.UtcNow;
                 receiverNextActionAt = DateTime.UtcNow.AddMilliseconds(350);
@@ -574,8 +601,12 @@ public sealed class Plugin : IDalamudPlugin
                 if (offeredNode == null || offeredNode->Type != NodeType.Text) return;
                 var offeredText = ((AtkTextNode*)offeredNode)->NodeText.ToString();
                 if (!TryParseOfferedGil(offeredText, out var offeredGil)) return;
-                if (offeredGil != receiverPendingGil) return;
-                if (receiverValidatedSenderFirstName == null) return;
+                if (receiverContinuous)
+                {
+                    if (offeredGil <= 0 || offeredGil > MaxTradeAmount) return;
+                    receiverPendingGil = offeredGil;
+                }
+                else if (offeredGil != receiverPendingGil || receiverValidatedSenderFirstName == null) return;
                 var agent = GetTradeAgent();
                 if (agent == null) return;
                 SendAgentEvent(agent, 0, 0, false);
@@ -590,7 +621,17 @@ public sealed class Plugin : IDalamudPlugin
                 // ECommons can throw if the Yes button's underlying UI component
                 // is not initialized yet. Retry briefly rather than stopping
                 // the whole multi-trade transfer on a transient null reference.
-                if (receiverValidatedSenderFirstName == null) return;
+                if (!receiverContinuous && receiverValidatedSenderFirstName == null) return;
+                if (receiverContinuous)
+                {
+                    var offeredNode = trade->GetNodeById(31);
+                    if (offeredNode == null || offeredNode->Type != NodeType.Text) return;
+                    if (!TryParseOfferedGil(((AtkTextNode*)offeredNode)->NodeText.ToString(), out var currentOffer) || currentOffer != receiverPendingGil)
+                    {
+                        CancelMismatchedTrade(trade, "Incoming gil amount changed after acceptance.");
+                        return;
+                    }
+                }
                 try
                 {
                     new AddonMaster.SelectYesno(yes).Yes();
@@ -644,9 +685,9 @@ public sealed class Plugin : IDalamudPlugin
             return false;
         }
         var available = (long)inventory->GetGil();
-        if (available < totalRemaining || available < installment)
+        if (available - senderReserveGil < totalRemaining || available - senderReserveGil < installment)
         {
-            var message = $"GilRouting: Insufficient gil: {available:N0} available, {totalRemaining:N0} remaining to send (next trade: {installment:N0}). Transfer cancelled.";
+            var message = $"GilRouting: Insufficient gil: {available:N0} available, {senderReserveGil:N0} reserved, {totalRemaining:N0} remaining to send (next trade: {installment:N0}). Transfer cancelled.";
             Log.Warning(message);
             pendingBalanceChatMessage = message;
             return false;
@@ -656,14 +697,26 @@ public sealed class Plugin : IDalamudPlugin
 
     private unsafe void OnCommand(string command, string args)
     {
-        if (!int.TryParse(args, out var gilAmount) || gilAmount <= 0)
+        if (isTradeInProgress || receiverArmed) { ReportPlayerError("GilRouting: Stop existing send/receive automation first."); return; }
+        if (!int.TryParse(args, out var gilAmount) || gilAmount == 0)
         {
-            ReportPlayerError("GilRouting: Invalid amount. Usage: /gilsend <positive amount>.");
+            ReportPlayerError("GilRouting: Invalid amount. Usage: /gilsend <amount or negative reserve>.");
             Log.Warning($"Invalid sender amount: {args}");
             return;
         }
+        senderReserveGil = 0;
+        if (gilAmount < 0)
+        {
+            senderReserveGil = -(long)gilAmount;
+            var inventory = InventoryManager.Instance();
+            if (inventory == null) { pendingBalanceChatMessage = "GilRouting: Cannot read your gil balance."; return; }
+            var sendable = (long)inventory->GetGil() - senderReserveGil;
+            if (sendable <= 0) { pendingBalanceChatMessage = $"GilRouting: Balance is already at or below the {senderReserveGil:N0} gil reserve. Nothing to send."; return; }
+            if (sendable > int.MaxValue) { pendingBalanceChatMessage = "GilRouting: Transfer amount exceeds supported range."; return; }
+            gilAmount = (int)sendable;
+            pendingBalanceChatMessage = $"GilRouting: Sending {gilAmount:N0} gil, reserving {senderReserveGil:N0} gil.";
+        }
         if (!TryCheckSenderBalance(CalculateTradeAmount(gilAmount, MaxTradeAmount), gilAmount)) return;
-        if (isTradeInProgress || receiverArmed) { ReportPlayerError("GilRouting: Stop existing send/receive automation first."); return; }
         tradeTargetName = null;
         remainingGil = gilAmount;
         isTradeInProgress = false;

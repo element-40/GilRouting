@@ -10,11 +10,11 @@ GilRouting is a Final Fantasy XIV Dalamud plugin for automating gil transfers be
 
 - Automated trade initiation, gil entry, acceptance, and confirmation on both characters.
 - Transfers split into installments of at most **1,000,000 gil**.
-- Receiver validates the incoming gil amount against the expected installment before pressing Trade.
-- Receiver checks the sender's **first name** against the player targeted when receive mode was armed.
+- In exact-amount mode, the receiver validates the incoming gil amount against the expected installment before pressing Trade.
+- In exact-amount mode, the receiver checks the sender's **first name** against the player targeted when receive mode was armed.
 - Receiver attempts to cancel an active trade if the sender's name does not match or the target changes.
 - Sender checks available gil before starting and before each installment; insufficient funds stop the transfer and generate an in-game message.
-- Receiver automatically re-arms between installments and stops when the requested total has been received.
+- Receiver automatically re-arms between installments and stops when the requested total has been received, or after 10 seconds of inactivity in continuous mode.
 
 ## Commands
 
@@ -22,9 +22,15 @@ GilRouting is a Final Fantasy XIV Dalamud plugin for automating gil transfers be
 | --- | --- |
 | `/gilsend <amount>` | Send the specified total gil to your currently targeted player. |
 | `/gilreceive <amount>` | Arm automatic receipt of the specified **total** gil from your currently targeted sender. |
+| `/gilsend -500000` | Send all gil above a 500,000 gil reserve. |
+| `/gilreceive` | Accept positive incoming gil offers from any sender until 10 seconds of idle time. |
 | `/gilreceive off` | Disable receiver automation. |
 
-Use positive whole-number amounts without commas (for example `2500000`). Both players should enter the **same total**, not the per-trade installment.
+For exact transfers, use positive whole-number amounts without commas (for example `2500000`). Both players should enter the **same total**, not the per-trade installment.
+
+## Reserve and continuous modes
+
+Use `/gilreceive` on the receiving character, then `/gilsend -500000` on the sending character to transfer its current balance minus 500,000 gil. The sender checks the reserve before each installment and stops if funds become insufficient. Continuous receiving does not require a target or exact amount; it accepts positive gil offers from any sender. The 10-second idle timer starts when armed and restarts when each completed trade window closes. The idle timer does not run during an active trade; the existing 30-second active-stage safety timeouts and cancellation behavior still apply. Only enable this mode around trusted characters. Use `/gilreceive off` to disarm.
 
 ## How to use
 
